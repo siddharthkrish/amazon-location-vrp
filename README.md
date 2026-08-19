@@ -1,234 +1,211 @@
 # Multi-trip vehicle routing with Amazon Location Service
 
-A script you run on your own machine to answer one question in front of a
-customer: can Amazon Location Service natively split a day's deliveries into
-several trips, each under a **maximum travel time**?
+This proof of concept evaluates how to plan multiple depot-to-depot delivery
+trips when every trip must stay within a maximum duration.
 
-There is nothing to deploy. `demo.py` walks the answer in six steps, prints what
-the service does and does not return at each one, and implements both candidate
-approaches side by side so the tradeoff is measurable rather than asserted.
+It compares two approaches:
 
-```bash
-uv sync
+1. **Amazon Location Service only** — use `OptimizeWaypoints` to evaluate
+   candidate trips, while custom code assigns stops to trips.
+2. **Amazon Location Service with OR-Tools** — use `CalculateRouteMatrix` for
+   road-network travel times and OR-Tools for trip assignment and sequencing.
 
-uv run demo.py           # the whole demo, offline, no AWS calls, no spend
-uv run demo.py --pause   # same, pausing between steps so you can talk over it
-uv run demo.py --scaling # just the cost curve as the stop count grows
-```
+The second approach is the recommended architecture for realistic workloads. It
+keeps road and traffic calculations in Amazon Location Service while using a
+purpose-built optimization engine for fleet constraints.
 
-![Architecture Diagram](architecture.png)
+![Architecture diagram](architecture.png)
 
-## The short answer
+## Executive summary
 
-**No, not natively — and the reason is a clean split, not a gap in the docs.**
+Amazon Location Service can optimize the order of stops for a single route, but
+it does not natively split a set of stops across multiple trips based on a
+maximum trip duration, vehicle count, or vehicle capacity.
 
-The problem has two halves, and Amazon Location Service is built to answer one
-of them completely and the other not at all.
+The project demonstrates that separation of responsibilities:
 
-**Sequencing within one trip: yes, and it is genuinely optimal.**
-`OptimizeWaypoints` takes a set of stops and one vehicle and returns the best
-order to visit them in. It is a real travelling-salesman solver working on the
-live road network, and it is richer than most people expect — it handles per-stop
-service durations, access hours, fixed appointment times, precedence constraints
-(`Before`), EU-style driver work and rest cycles, truck dimension and hazmat
-profiles, toll and ferry avoidance, and traffic at a given departure time. You
-should not try to reimplement any of that.
-
-**Clustering into multiple trips under a time cap: no.** `OptimizeWaypoints` has
-no parameter for a maximum trip duration, no vehicle count, and no capacity. Its
-entire request shape is:
-
-```
-Origin, OriginOptions, Destination, DestinationOptions, Waypoints,
-TravelMode, TravelModeOptions, OptimizeSequencingFor, DepartureTime,
-Traffic, Avoid, Exclude, Clustering, Driver, Key
-```
-
-Given five stops, it returns one trip containing all five, however long that
-takes. It will not tell you "this needs two vehicles", and it will not propose
-`Depot → B → A → Depot` plus `Depot → C → E → D → Depot`. That decision —
-how many trips, and which stops go on each — is yours.
-
-One point of genuine confusion worth clearing up on a call: the `Clustering`
-parameter does **not** create multiple trips. It groups nearby waypoints so they
-get visited consecutively *within the single returned route*, reported as a
-`ClusterIndex` per waypoint. It is a route-shaping hint, not fleet assignment.
-
-So the capability question resolves as: Amazon Location Service is an excellent
-**routing engine** and is not a **fleet optimizer**. There is no managed AWS
-service that solves capacitated VRP end to end; the documented pattern is to pair
-Location's matrix API with a solver, which is Option 2 below.
-
-## What the demo shows
-
-Scenario: depot in Seattle SODO, five stops (Ballard, Bellevue, Kirkland,
-Renton, West Seattle), 15 minutes of service time per stop, **2-hour cap per
-trip**.
-
-Step 2 hands all five stops to `OptimizeWaypoints` and shows what comes back:
-one trip, **2h53m**, 53 minutes over the cap, with no parameter available to fix
-it. That is the crux of the conversation.
-
-Steps 3 and 4 make the clustering decision two different ways, and step 5 puts
-them side by side. All three find a two-trip plan; they do not all find the same
-one.
-
-|  | Option 1 | Option 2 |
-|---|---|---|
-| Routing data | `OptimizeWaypoints` | `CalculateRouteMatrix` |
-| Clustering + sequencing decisions | your own code, calling the API as an oracle | OR-Tools, locally |
-| API calls at 5 stops | 31 (exact) / 7 (heuristic) | 1 matrix request |
-| API calls at 200 stops | 1.6 × 10⁶⁰ (exact) / at least 201 (heuristic) | 4 matrix requests |
-| Optimality | provable, but only at toy sizes | at or near optimal at real sizes |
-| Extra constraints (capacity, time windows, shifts) | not expressible | expressible |
-
-```
-approach                                     trips     total   longest  calls
------------------------------------------------------------------------------
-Option 1 (ALS only) -- exact                     2     3h04m     1h52m     31
-Option 1 (ALS only) -- sweep heuristic           2     3h17m     1h56m      7
-Option 2 (CalculateRouteMatrix + OR-Tools)       2     3h04m     1h52m      3
-
-Trip 1: DEPOT -> A -> E -> DEPOT        [1h11m = 41m driving + 30m on site]
-Trip 2: DEPOT -> B -> C -> D -> DEPOT   [1h52m = 1h07m driving + 45m on site]
-```
-
-Three things to take from this:
-
-1. **OR-Tools matched the proven optimum using one matrix request instead of
-   31 calls.** The
-   exact Option 1 result is a genuine optimum — every subset priced by the
-   service, then partitioned exactly — so this is a real cross-check, not two
-   heuristics agreeing with each other.
-2. **The cheap ALS-only heuristic was 13 minutes worse per day** and pushed its
-   longest trip to 1h56m, four minutes from breaching. That is the cost of doing
-   clustering without a solver.
-3. **The sequences agree.** Option 2 re-runs each of its trips through
-   `OptimizeWaypoints`, and the service returns the same order at the same
-   duration. The matrix carries enough information to sequence correctly. (Those
-   are the only extra calls in Option 2's count of 3, and they are a cross-check,
-   not a requirement.)
-
-Step 6 is the scaling behaviour, which is the part that should drive the
-decision:
-
-```
- stops    opt1 exact calls    opt1 sweep min  opt2 calls  opt2 solve  trips   longest
--------------------------------------------------------------------------------------
-     5                  31               >=6           1       2.00s      2     1h56m
-    10               1,023              >=11           1       2.00s      4     1h57m
-    25            3.36e+07              >=26           1       2.00s      9     1h58m
-    50            1.13e+15              >=51           1       2.00s     17     1h59m
-   100            1.27e+30             >=101           1       5.01s     33     1h59m
-   200            1.61e+60             >=201           4       5.04s     61     1h59m
-```
-
-200 stops, 61 trips, every one inside the 2-hour cap, from **four tiled matrix
-requests and five seconds of local compute**. The exact ALS-only approach is
-already unusable at 25 stops (33 million billable calls for a single day's
-plan).
-
-## Option 1 in detail — `option1_native_api/solve_native.py`
-
-Uses nothing but Amazon Location Service. Because the API cannot cluster, the
-code has to, using `OptimizeWaypoints` to price each candidate set of stops.
-
-**`solve_exact`** prices all 2ⁿ−1 non-empty subsets (one call each), discards
-those exceeding the cap, then runs an exact set-partitioning dynamic program over
-bitmasks to pick the cheapest combination of within-limit trips. This is the
-mathematically optimal multi-trip plan, obtained using only Location for routing
-knowledge. It is also O(2ⁿ) API calls, which is why it exists as a benchmark
-rather than a recommendation.
-
-**`solve_sweep`** is what an ALS-only production system realistically looks like:
-order stops by compass bearing from the depot, add them to a trip until
-`OptimizeWaypoints` reports the cap would be breached, then start a new trip.
-Linear in stop count, so it scales — but with no optimality guarantee, and no way
-to express vehicle capacity, delivery time windows, or driver shift limits, since
-those live in the clustering decision the API does not make.
-
-## Option 2 in detail — `option2_matrix_solver/solve_matrix_ortools.py`
-
-The recommended shape. Each system does the part it is good at.
-
-**Amazon Location Service answers the road question.**
-`CalculateRouteMatrix` returns traffic-aware, travel-mode-aware driving times
-and distances for every pair of points. The sample uses one request through 150
-points and tiles both matrix axes above that limit. This is the part you cannot
-compute yourself, and the part straight-line distance gets badly wrong.
-
-**OR-Tools answers the combinatorial question.** The maximum travel time becomes
-the capacity of a time dimension:
-
-```python
-routing.AddDimension(
-    transit_cb,               # driving time + service time at the stop being left
-    0,                        # slack: raise to allow waiting for time windows
-    cfg.max_trip_duration_s,  # <-- the constraint under evaluation
-    True,                     # fix start cumul to zero, so the end cumul IS trip duration
-    "Time",
-)
-routing.SetFixedCostOfAllVehicles(cfg.vehicle_fixed_cost_s)  # prefer fewer, fuller trips
-```
-
-That dimension is also the extension point. Everything a real fleet needs is a
-few lines in the same model, and none of it requires more API calls:
-
-| Requirement | How |
+| Responsibility | Component |
 |---|---|
-| Vehicle capacity (weight, volume, pallets) | a second dimension with per-vehicle capacities |
-| Delivery time windows | `dimension.CumulVar(index).SetRange(open, close)` plus slack |
-| Driver shift length | `SetSpanUpperBoundForVehicle` |
-| Multiple depots | per-vehicle start/end indices in `RoutingIndexManager` |
-| Optional / overflow orders | `AddDisjunction` with a drop penalty |
-| Vehicle skills, certifications | `SetAllowedVehiclesForIndex` |
-| Balanced workloads | `SetGlobalSpanCostCoefficient` |
+| Road-network travel times and distances | Amazon Location Service Routes |
+| Assignment of stops to trips | OR-Tools |
+| Stop sequence within each trip | OR-Tools, optionally checked with `OptimizeWaypoints` |
+| Route geometry and driver instructions | `CalculateRoutes` in a production integration |
 
-For final driver-facing output — polyline geometry, turn-by-turn instructions,
-toll estimates — feed each solved trip's ordered stops into `CalculateRoutes`.
-That is one call per trip, and only for trips you actually dispatch. The demo
-does not call it.
+For the included five-stop Seattle scenario, the offline demonstration produces
+a feasible two-trip plan under a two-hour limit. The matrix-based approach
+matches the exhaustive benchmark while using substantially fewer routing
+requests.
 
-## Running it
+> **Important:** Offline results are illustrative. They use a deterministic
+> geographic approximation rather than real roads, traffic, bridges, or
+> ferries. Use `--live` to obtain Amazon Location Service results.
+
+## What is included
+
+The demonstration walks through six stages:
+
+1. Define the depot, delivery stops, service time, and trip-duration limit.
+2. Send all stops to `OptimizeWaypoints` and inspect the single returned trip.
+3. Build multiple trips using Amazon Location Service and custom clustering.
+4. Build multiple trips using a route matrix and OR-Tools.
+5. Compare trip count, total duration, longest trip, and request count.
+6. Show how the approaches scale as the number of stops increases.
+
+The default scenario uses:
+
+- One depot in Seattle SODO
+- Five delivery locations
+- 15 minutes of service time per stop
+- A maximum duration of two hours per trip, including driving and service time
+- Up to four vehicles
+
+## Prerequisites
+
+- Python 3.12 or later
+- [`uv`](https://docs.astral.sh/uv/) for dependency and environment management
+- For live mode only: AWS credentials with access to Amazon Location Service
+  Routes V2
+
+No AWS resources are required for offline mode, and nothing is deployed by the
+default workflow.
+
+## Quick start
+
+Install the dependencies:
 
 ```bash
 uv sync
-
-uv run demo.py                                # offline simulation
-uv run demo.py --pause                        # step through it for an audience
-uv run demo.py --scaling                      # just the cost curve
-uv run demo.py --live --profile <profile>     # real Amazon Location calls
 ```
 
-Flags worth reaching for mid-conversation: `--max-trip-minutes`,
-`--service-minutes`, `--max-vehicles`, `--travel-mode
-{Car,Pedestrian,Scooter,Truck}`, `--skip-exact`.
+Run the complete demonstration without making AWS calls:
 
-Try `--max-trip-minutes 90` to force three trips, or `--max-trip-minutes 200` to
-watch the constraint stop binding and all three approaches collapse to a single
-trip. That second one is a good way to show the cap is real and not hardcoded.
+```bash
+uv run demo.py
+```
 
-The individual solvers also run standalone if you want to show one in isolation:
+Other useful commands:
+
+```bash
+uv run demo.py --pause     # pause between stages for a guided walkthrough
+uv run demo.py --scaling   # show only the scaling comparison
+uv run demo.py --help      # list all available options
+```
+
+Run the solvers separately:
 
 ```bash
 uv run option1_native_api/solve_native.py
 uv run option2_matrix_solver/solve_matrix_ortools.py
 ```
 
-### Offline mode is a simulation
+## Approaches compared
 
-With no `--live` flag, travel times come from a local great-circle
-approximation with a detour factor, not from Amazon Location. It exists so the
-demo runs on a plane, without credentials and without spend, and so the two
-options can be compared deterministically. It knows nothing about roads,
-bridges, ferries, or traffic — never quote its numbers as drive times.
+### Option 1: Amazon Location Service with custom trip assignment
 
-### Running `--live`
+`OptimizeWaypoints` sequences the stops in one candidate trip. Because the API
+does not assign stops across vehicles, the application must decide which
+candidate groups to evaluate.
 
-`--live` makes real, billable calls. Nothing is created and nothing is written:
-the only permissions needed are read-only Routes V2 actions, which you can add
-to a role you already assume. There is no CloudFormation template in this sample
-because there is nothing to provision.
+Two implementations are included:
+
+- **Exact:** evaluates every non-empty subset of stops, removes trips that exceed
+  the duration limit, and uses dynamic programming to select the lowest-cost
+  feasible partition. This provides a benchmark for small scenarios, but
+  requires `2^n - 1` routing requests for `n` stops.
+- **Sweep heuristic:** orders stops geographically and fills one trip at a time.
+  This scales linearly in request count, but does not guarantee an optimal result.
+
+The exact implementation is intended for comparison only. Do not use it in live
+mode for more than a small number of stops.
+
+### Option 2: Route matrix with OR-Tools
+
+`CalculateRouteMatrix` supplies travel times and distances between every pair of
+locations. OR-Tools then determines:
+
+- How many trips to use
+- Which stops belong to each trip
+- The order of stops within each trip
+- Whether every trip complies with the duration limit
+
+The duration limit is represented as an OR-Tools time dimension:
+
+```python
+routing.AddDimension(
+    transit_cb,
+    0,
+    cfg.max_trip_duration_s,
+    True,
+    "Time",
+)
+```
+
+This model can be extended to support additional operating constraints:
+
+| Requirement | OR-Tools model extension |
+|---|---|
+| Vehicle capacity | Add a capacity dimension with per-vehicle limits |
+| Delivery time windows | Constrain time-dimension cumulative variables |
+| Driver shift limits | Set a per-vehicle span upper bound |
+| Multiple depots | Configure vehicle-specific start and end locations |
+| Optional orders | Add disjunctions with drop penalties |
+| Vehicle skills | Restrict the vehicles allowed for a stop |
+| Workload balancing | Add a global span cost coefficient |
+
+For dispatch, each solved trip can be passed to `CalculateRoutes` to obtain
+route geometry, turn-by-turn instructions, and other route details. That call is
+outside the scope of this demonstration.
+
+## Example offline result
+
+The default scenario produces the following comparison. Values are based on the
+offline approximation and must not be interpreted as real drive times.
+
+| Approach | Trips | Total duration | Longest trip | Simulated API calls |
+|---|---:|---:|---:|---:|
+| Exact Amazon Location approach | 2 | 3h04m | 1h52m | 31 |
+| Sweep heuristic | 2 | 3h17m | 1h56m | 7 |
+| Route matrix with OR-Tools | 2 | 3h04m | 1h52m | 3 |
+
+The three requests shown for the matrix approach consist of one matrix request
+and two optional `OptimizeWaypoints` cross-checks. The solve itself requires
+only the matrix request.
+
+## Configuration
+
+The main command accepts the following scenario options:
+
+```text
+--max-trip-minutes MINUTES
+--service-minutes MINUTES
+--max-vehicles COUNT
+--travel-mode {Car,Pedestrian,Scooter,Truck}
+--skip-exact
+```
+
+For example:
+
+```bash
+uv run demo.py --max-trip-minutes 90
+uv run demo.py --max-trip-minutes 200
+uv run demo.py --max-vehicles 3 --service-minutes 20
+```
+
+Shared defaults, including departure time, traffic usage, optimization mode,
+vehicle fixed cost, and solver time limit, are defined in `common/config.py`.
+
+## Live AWS mode
+
+Live mode makes real, billable requests to Amazon Location Service:
+
+```bash
+uv run demo.py --live --profile <aws-profile> --region <aws-region>
+```
+
+The code uses the standard AWS credential provider chain. Prefer short-lived
+credentials supplied by AWS IAM Identity Center or an assumed role.
+
+The minimum Routes V2 permissions used by the demonstration are:
 
 ```json
 {
@@ -246,103 +223,105 @@ because there is nothing to provision.
 }
 ```
 
-Routes V2 is resource-independent — there is no route calculator resource to
-scope to, so these actions take `*`. Authenticate with short-lived credentials
-(AWS SSO, an assumed role, `aws sts`); the sample uses whatever the environment
-or `--profile` gives it.
+Add `geo-routes:CalculateRoutes` if the solution is extended to generate final
+driver routes.
 
-Note on cost if you take this further: mind `--skip-exact` before running
-`--live` at anything above a handful of stops. The exact strategy is 2ⁿ−1
-billable calls by design, which is the whole point of showing it, and it is
-easy to leave enabled by accident.
+> **Cost control:** Use `--skip-exact` for live testing unless the scenario has
+> only a few stops. The exact approach intentionally makes `2^n - 1` billable
+> `OptimizeWaypoints` requests.
 
-The `--live` request bodies have been validated against the real `geo-routes`
-service model. Live matrix attempts also confirmed that the sum of
-`RoutingBoundary.Geometry.AutoCircle.Margin` and `MaxRadius` cannot exceed
-200 km; the client defaults to a 10 km margin plus a 190 km maximum radius and
-validates that invariant locally. The example totals above remain offline
-simulation results. Expect real drive times, and potentially the resulting trip
-clusters, to differ.
+The included `template.yaml` is an optional CloudFormation template that creates
+an IAM managed policy and a private S3 bucket intended for matrix caching. The
+current demonstration does not read from or write to that cache automatically;
+cache integration is a production extension.
 
-## If the customer wants to productionize this
+## Scaling characteristics
 
-Option 2 is the piece that moves to AWS; the split does not change. A plan run
-becomes a Step Functions workflow: load orders from DynamoDB, geocode addresses
-with Amazon Location Places (caching results), build the cost matrix with
-`CalculateRouteMatrix`, solve with OR-Tools on Lambda or Fargate, materialize
-dispatched trips with `CalculateRoutes`, then publish the plan and track
-execution with Location Trackers and Geofences.
+The two approaches have fundamentally different request profiles:
 
-Three things worth flagging early:
+| Stops | Exact approach | Sweep minimum | Matrix approach |
+|---:|---:|---:|---:|
+| 5 | 31 | 6 | 1 |
+| 10 | 1,023 | 11 | 1 |
+| 25 | 33,554,431 | 26 | 1 |
+| 50 | 1.13 × 10¹⁵ | 51 | 1 |
+| 100 | 1.27 × 10³⁰ | 101 | 1 |
+| 200 | 1.61 × 10⁶⁰ | 201 | 4 |
 
-**Cache the matrix.** It is the dominant API cost and it is highly reusable —
-the same stop set at the same departure hour yields the same matrix. Key on stop
-set, travel mode, routing preference, and departure *hour*; keying on the exact
-timestamp makes every request a miss. This demo has no cache, deliberately,
-because caching would hide the call counts it exists to measure.
+The matrix implementation tiles requests at 150 points per origin and
+destination axis. OR-Tools runs locally after the matrix has been assembled, so
+its search duration is controlled independently through the solver time limit.
 
-**Size the solver, not the API.** Lambda is fine up to roughly a hundred stops
-with a few seconds of search. Beyond that, Fargate or AWS Batch, both because
-the search budget wants to be tens of seconds and because Lambda's 15-minute
-ceiling and memory limits become the binding constraint rather than the problem
-itself.
+These figures describe the implementation's request behavior, not pricing.
+Confirm current service quotas, regional availability, and pricing before
+production sizing.
 
-**Keep `RoutingBoundary` bounded.** `Unbounded: true` is accepted but carries a
-much smaller maximum matrix size. This sample uses `AutoCircle`, which lets the
-service fit a boundary around the supplied points so no stop can fall outside
-it.
+## Production considerations
 
-If they would rather not own a solver, the same Location matrix feeds commercial
-routing engines available through AWS Marketplace. The architectural split is
-identical; only the solver changes hands.
+A production implementation can retain the same architectural split:
 
-## Implementation notes worth knowing
+1. Load orders and vehicle availability.
+2. Geocode and validate delivery addresses.
+3. Retrieve or calculate a travel-time matrix.
+4. Solve the constrained vehicle-routing problem.
+5. Generate route geometry for the selected trips.
+6. Publish the plan to the dispatch or driver application.
 
-Things in this sample that cost time to discover:
+Consider the following before production use:
 
-- **Positions are `[longitude, latitude]`** everywhere in Routes V2 — GeoJSON
-  order, the reverse of how coordinates are usually spoken. Reversing them
-  produces `NoMatch` errors rather than obviously wrong routes.
-- **`Waypoints[].Before` holds integer indices** into the `Waypoints` array, not
-  waypoint ID strings. The prose documentation does not make this obvious; the
-  service model does.
-- **`OriginOptions` only accepts `Id`.** Unlike `DestinationOptions`, it has no
-  `ServiceDuration` or `AccessHours`. Depot dwell time has to be modelled
-  elsewhere.
-- **Give the origin and the return-to-depot destination different `Id` values.**
-  They both appear in `Connections` as `From`/`To`, so reusing one ID makes the
-  returned connection graph ambiguous. This sample uses `DEPOT` and `DEPOT_END`.
-- **Check `ImpedingWaypoints` on every response.** When constraints cannot be
-  satisfied, the offending stops come back there with `FailedConstraints`
-  attached, and the call still succeeds. Ignoring it means silently planning
-  around stops that were never served.
-- **Check `ErrorCount` on matrix responses.** Failed cells are still present in
-  `RouteMatrix`, with an `Error` field, and a `0` duration in an unchecked cell
-  will quietly corrupt a solve.
-- **Durations are seconds, distances are meters.** Truck weights are kilograms;
-  truck dimensions are centimeters.
+- **Cache reusable matrices.** Include the stop set, travel mode, routing
+  preference, departure-time bucket, and traffic setting in the cache key.
+- **Validate all service responses.** Matrix responses can contain failed cells,
+  and waypoint optimization can report stops that could not be included.
+- **Choose compute based on problem size.** Small solves may fit a short-lived
+  function; larger instances benefit from a container with an explicit search
+  budget.
+- **Test with representative operational data.** Offline mode is designed for
+  repeatable comparison, not travel-time prediction.
+- **Monitor cost and latency.** Matrix size, solve duration, and route-generation
+  calls should be observable per planning run.
 
-Verify current matrix quotas and pricing for your region against the Amazon
-Location Service quotas and pricing pages before sizing on them. The sample
-tiles at 150 origins by 150 destinations per request.
+## Implementation notes
 
-## Layout
+- Coordinates use `[longitude, latitude]` order.
+- Durations are expressed in seconds and distances in meters.
+- The origin and return destination should use distinct IDs when interpreting
+  `OptimizeWaypoints` connections.
+- `Waypoints[].Before` contains waypoint-array indices, not waypoint ID strings.
+- `Clustering` in `OptimizeWaypoints` groups nearby stops within a single route;
+  it does not create multiple vehicle trips.
+- The client checks `ImpedingWaypoints` and matrix `ErrorCount` so failed stops
+  or cells do not silently enter a plan.
+- The matrix client uses a bounded `AutoCircle` routing boundary and validates
+  its configured radius and margin locally.
 
-```
-demo.py            the demo: six steps, offline by default
-common/
-  locations.py     the depot and five delivery points
-  config.py        constraints and routing options in one place
-  als_client.py    metered geo-routes wrapper + offline simulation
-  model.py         Trip / Solution types shared by both options
-option1_native_api/solve_native.py             ALS only: exact and sweep
-option2_matrix_solver/solve_matrix_ortools.py  matrix + OR-Tools
-tests/test_vrp.py                              focused solver regressions
-diagram.yaml       architecture diagram source
+## Repository structure
+
+```text
+demo.py                                      guided six-stage demonstration
+common/                                      shared configuration, models, and AWS client
+option1_native_api/solve_native.py           exact and sweep implementations
+option2_matrix_solver/solve_matrix_ortools.py matrix and OR-Tools implementation
+scaling_demo.py                              synthetic scaling scenario
+tests/test_vrp.py                            solver and request-handling tests
+template.yaml                                optional IAM policy and S3 cache resources
+diagram.yaml                                 architecture diagram source
 ```
 
-Run the tests with:
+## Testing
+
+Run the automated tests with:
 
 ```bash
 uv run python -m unittest discover -s tests -v
 ```
+
+All tests run in offline mode and do not make AWS requests.
+
+## Scope and limitations
+
+This repository is a technical proof of concept, not a production dispatch
+system. It does not include a user interface, address ingestion, geocoding,
+persistent plans, live vehicle tracking, driver applications, or production
+monitoring. Those capabilities can be added around the recommended matrix and
+solver architecture without changing the core separation of responsibilities.
