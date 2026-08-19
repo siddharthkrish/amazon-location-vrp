@@ -1,0 +1,9 @@
+[project]
+name = "location-service-vrp"
+version = "0.1.0"
+description = "Multi-trip vehicle routing under a max travel time constraint, comparing Amazon Location Service alone against CalculateRouteMatrix plus OR-Tools"
+requires-python = ">=3.12"
+dependencies = [
+    "boto3>=1.35",
+    "ortools>=9.10",
+]

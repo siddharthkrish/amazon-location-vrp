@@ -1,0 +1,139 @@
+AWSTemplateFormatVersion: '2010-09-09'
+
+Description: >
+  Supporting resources for the Amazon Location Service multi-trip vehicle
+  routing sample: a read-only managed policy for the Routes V2 APIs, and an S3
+  bucket that caches CalculateRouteMatrix responses. The matrix is the dominant
+  API cost in this architecture and is highly reusable, so caching it is the
+  single most effective cost control.
+
+  The solver itself runs locally in this sample and needs no infrastructure. See
+  the README for the Step Functions topology this scales into.
+
+Parameters:
+  MatrixCacheRetentionDays:
+    Type: Number
+    Default: 30
+    MinValue: 1
+    MaxValue: 365
+    Description: >
+      Days to keep cached matrices. Road networks and traffic patterns drift, so
+      entries should expire rather than be trusted indefinitely.
+
+Resources:
+
+  # --------------------------------------------------------------------------
+  # Matrix cache
+  #
+  # Keyed on the stop set, travel mode, and departure hour (see
+  # common/matrix_cache.py). Private in every direction: the sample reads and
+  # writes it with the caller's own credentials, so no bucket policy is needed.
+  # --------------------------------------------------------------------------
+  MatrixCacheBucket:
+    Type: AWS::S3::Bucket
+    UpdateReplacePolicy: Retain
+    DeletionPolicy: Delete  # cache only; nothing here is a source of truth
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+            BucketKeyEnabled: true
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      VersioningConfiguration:
+        Status: Enabled
+      LifecycleConfiguration:
+        Rules:
+          - Id: ExpireCachedMatrices
+            Status: Enabled
+            Prefix: matrices/
+            ExpirationInDays: !Ref MatrixCacheRetentionDays
+          - Id: ExpireNoncurrentVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 1
+          - Id: AbortIncompleteUploads
+            Status: Enabled
+            AbortIncompleteMultipartUpload:
+              DaysAfterInitiation: 7
+
+  # Deny any request that is not TLS. Public access is already blocked above;
+  # this closes the in-transit gap.
+  MatrixCacheBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref MatrixCacheBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt MatrixCacheBucket.Arn
+              - !Sub '${MatrixCacheBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': false
+
+  # --------------------------------------------------------------------------
+  # Permissions
+  #
+  # Attach this to a role you already assume (AWS SSO permission set, EC2/ECS
+  # task role, Lambda execution role). Deliberately a managed policy rather than
+  # an IAM user: this sample mints no long-lived credentials.
+  # --------------------------------------------------------------------------
+  RoutingPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: >
+        Read-only access to the Amazon Location Service Routes V2 APIs used by
+        the VRP sample, plus read/write on the matrix cache bucket.
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # Routes V2 is resource-independent -- there is no route calculator
+          # resource to scope to, so these actions take '*'. All three are
+          # read-only: they compute routes and return them, and create nothing.
+          - Sid: RoutesV2ReadOnly
+            Effect: Allow
+            Action:
+              - 'geo-routes:CalculateRouteMatrix'   # option 2: the cost matrix
+              - 'geo-routes:OptimizeWaypoints'      # option 1: sequence a trip
+              - 'geo-routes:CalculateRoutes'        # geometry for dispatched trips
+            Resource: '*'
+          - Sid: MatrixCacheReadWrite
+            Effect: Allow
+            Action:
+              - 's3:GetObject'
+              - 's3:PutObject'
+            Resource: !Sub '${MatrixCacheBucket.Arn}/matrices/*'
+          - Sid: MatrixCacheList
+            Effect: Allow
+            Action: 's3:ListBucket'
+            Resource: !GetAtt MatrixCacheBucket.Arn
+            Condition:
+              StringLike:
+                's3:prefix': 'matrices/*'
+
+Outputs:
+  MatrixCacheBucket:
+    Description: >
+      Export as VRP_MATRIX_CACHE_BUCKET to enable matrix caching. Leave unset
+      and the sample runs without a cache.
+    Value: !Ref MatrixCacheBucket
+
+  RoutingPolicyArn:
+    Description: Attach this managed policy to the role you run the sample with.
+    Value: !Ref RoutingPolicy
+
+  EnableCacheCommand:
+    Description: Shell command to point the sample at the cache bucket.
+    Value: !Sub 'export VRP_MATRIX_CACHE_BUCKET=${MatrixCacheBucket}'

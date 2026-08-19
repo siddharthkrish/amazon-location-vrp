@@ -1,0 +1,95 @@
+title: Multi-Trip Vehicle Routing with Amazon Location Service
+direction: LR
+
+nodes:
+  - id: dispatcher
+    type: general.User
+    label: Dispatcher / Driver App
+
+clusters:
+  - name: AWS Cloud
+    clusters:
+      - name: Trigger
+        nodes:
+          - id: schedule
+            type: integration.Eventbridge
+            label: EventBridge (nightly plan)
+          - id: api
+            type: network.APIGateway
+            label: API Gateway (re-plan)
+
+      - name: Orchestration
+        nodes:
+          - id: sfn
+            type: integration.StepFunctions
+            label: Step Functions
+
+      - name: Amazon Location Service
+        nodes:
+          - id: places
+            type: general.General
+            label: Places (geocode)
+          - id: matrix
+            type: general.General
+            label: CalculateRouteMatrix
+          - id: routes
+            type: general.General
+            label: CalculateRoutes
+
+      - name: Solver
+        nodes:
+          - id: solver
+            type: compute.Fargate
+            label: OR-Tools (Lambda or Fargate)
+
+      - name: State
+        nodes:
+          - id: orders
+            type: database.Dynamodb
+            label: DynamoDB (orders, plans)
+          - id: cache
+            type: storage.S3
+            label: S3 (matrix cache)
+
+      - name: Delivery
+        nodes:
+          - id: notify
+            type: integration.SNS
+            label: SNS / AppSync
+
+edges:
+  - from: schedule
+    to: sfn
+    label: "1. Start"
+  - from: api
+    to: sfn
+    label: On demand
+  - from: sfn
+    to: orders
+    label: "2. Load stops"
+  - from: sfn
+    to: places
+    label: "3. Geocode"
+  - from: sfn
+    to: cache
+    label: "4. Cache lookup"
+  - from: cache
+    to: matrix
+    label: On miss only
+    style: dashed
+  - from: matrix
+    to: solver
+    label: "5. Cost matrix"
+  - from: solver
+    to: routes
+    label: "6. Geometry per trip"
+  - from: solver
+    to: orders
+    label: "7. Store plan"
+  - from: orders
+    to: notify
+    label: "8. Publish"
+  - from: notify
+    to: dispatcher
+    label: Assigned trips
+    style: dashed
