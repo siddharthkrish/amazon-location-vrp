@@ -18,23 +18,18 @@ from dataclasses import dataclass, field
 from typing import Any, Iterable, Sequence
 
 from .config import Config
-from .matrix_cache import S3MatrixCache, cache_key
 
 
 @dataclass
 class CallLog:
-    """Per-operation request counter, plus matrix cells billed and cache hits."""
+    """Per-operation request counter, plus matrix cells billed."""
 
     counts: dict[str, int] = field(default_factory=dict)
     matrix_cells: int = 0
-    cache_hits: int = 0
 
     def record(self, operation: str, cells: int = 0) -> None:
         self.counts[operation] = self.counts.get(operation, 0) + 1
         self.matrix_cells += cells
-
-    def record_cache_hit(self) -> None:
-        self.cache_hits += 1
 
     @property
     def total(self) -> int:
@@ -42,14 +37,10 @@ class CallLog:
 
     def summary(self) -> str:
         if not self.counts:
-            return "no API calls" + (
-                f" ({self.cache_hits} served from cache)" if self.cache_hits else ""
-            )
+            return "no API calls"
         parts = [f"{op} x{n}" for op, n in sorted(self.counts.items())]
         if self.matrix_cells:
             parts.append(f"{self.matrix_cells} matrix cells")
-        if self.cache_hits:
-            parts.append(f"{self.cache_hits} served from cache")
         return ", ".join(parts)
 
 
@@ -58,6 +49,7 @@ class CallLog:
 # --------------------------------------------------------------------------
 
 _EARTH_RADIUS_M = 6_371_000.0
+_MAX_AUTO_CIRCLE_TOTAL_M = 200_000
 # Roads are not straight lines. This inflates great-circle distance towards
 # something road-like for the offline mode only.
 _DETOUR_FACTOR = 1.32
@@ -127,13 +119,9 @@ def _tsp_order(
 class RoutesClient:
     """Metered facade over `geo-routes`, with an offline mode."""
 
-    def __init__(self, config: Config, cache: S3MatrixCache | None = None):
+    def __init__(self, config: Config):
         self.config = config
         self.calls = CallLog()
-        # Inert unless VRP_MATRIX_CACHE_BUCKET is set. Offline runs skip it: the
-        # local approximation is free, so caching it would only obscure the
-        # call counts this sample is trying to measure.
-        self.cache = cache if cache is not None else S3MatrixCache()
         self._client = None
         if not config.offline:
             import boto3  # imported lazily so offline mode needs no boto3
@@ -157,7 +145,7 @@ class RoutesClient:
         origins: list[Sequence[float]],
         destinations: list[Sequence[float]] | None = None,
         margin_m: int = 10_000,
-        max_radius_m: int = 400_000,
+        max_radius_m: int = 190_000,
     ) -> dict[str, Any]:
         """Travel time/distance for every origin x destination pair.
 
@@ -166,14 +154,15 @@ class RoutesClient:
         no stop can fall outside the boundary. `Unbounded: true` is accepted but
         carries a much smaller maximum matrix size, so avoid it for fleet work.
         """
+        if margin_m + max_radius_m > _MAX_AUTO_CIRCLE_TOTAL_M:
+            raise ValueError(
+                "AutoCircle margin_m + max_radius_m must be at most "
+                f"{_MAX_AUTO_CIRCLE_TOTAL_M:,} m"
+            )
+
         destinations = destinations if destinations is not None else origins
         cells = len(origins) * len(destinations)
 
-        # Offline deliberately returns before the cache is touched, in both
-        # directions. Simulated travel times must never be written to a cache
-        # that a later --live run could read back and mistake for real drive
-        # times, and reading real cached matrices here would defeat the point of
-        # a deterministic, network-free mode.
         if self.config.offline:
             self.calls.record("CalculateRouteMatrix", cells)
             return {
@@ -183,19 +172,6 @@ class RoutesClient:
                 "ErrorCount": 0,
                 "PricingBucket": "OFFLINE-SIMULATION",
             }
-
-        key = cache_key(
-            origins,
-            destinations,
-            self.config.travel_mode,
-            self.config.optimize_for,
-            self.config.departure_time,
-            self.config.use_traffic,
-        )
-        cached = self.cache.get(key)
-        if cached is not None:
-            self.calls.record_cache_hit()
-            return cached
 
         request: dict[str, Any] = {
             "Origins": [{"Position": list(p)} for p in origins],
@@ -224,7 +200,6 @@ class RoutesClient:
                 f"matrix returned {response['ErrorCount']} uncomputable cell(s): {bad[:5]}"
             )
 
-        self.cache.put(key, response)  # only clean responses are worth keeping
         return response
 
     # -- OptimizeWaypoints ------------------------------------------------

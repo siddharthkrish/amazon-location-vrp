@@ -2,8 +2,8 @@
 
 This is the recommended shape. It separates the two halves of the problem:
 
-  Amazon Location Service answers the road-network question. One
-  CalculateRouteMatrix call returns real, traffic-aware, travel-mode-aware
+  Amazon Location Service answers the road-network question. Tiled
+  CalculateRouteMatrix calls return real, traffic-aware, travel-mode-aware
   driving times for every pair of points. That is the part you cannot compute
   yourself, and the part straight-line distance gets badly wrong.
 
@@ -12,9 +12,9 @@ This is the recommended shape. It separates the two halves of the problem:
   to the maximum trip duration, and to whatever else you add later (capacity,
   time windows, driver shifts, skills, pickup-and-delivery pairs).
 
-Cost and scaling: one API call of (n+1)^2 cells regardless of how hard the
-combinatorics are, and the solver runs locally in milliseconds to seconds. That
-is the property Option 1 lacks.
+Cost and scaling: one or more tiled matrix calls cover (n+1)^2 cells regardless
+of how hard the combinatorics are, and the solver runs locally in milliseconds
+to seconds. That is the property Option 1 lacks.
 
 Optionally re-checks each resulting trip against OptimizeWaypoints, which is a
 useful way to confirm the matrix-driven sequence agrees with the service's own.
@@ -22,9 +22,11 @@ useful way to confirm the matrix-driven sequence agrees with the service's own.
 
 from __future__ import annotations
 
+import math
 import sys
 import time
 from pathlib import Path
+from typing import Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -32,27 +34,56 @@ from ortools.constraint_solver import pywrapcp, routing_enums_pb2
 
 from common.als_client import RoutesClient, positions_of
 from common.config import Config
-from common.locations import ALL_STOPS, DELIVERIES
+from common.locations import DELIVERIES, DEPOT, Stop
 from common.model import Solution, Trip, hms
 
 DEPOT_INDEX = 0
+MATRIX_TILE_SIZE = 150
 
 
-def fetch_matrix(client: RoutesClient) -> tuple[list[list[int]], list[list[int]]]:
-    """One call -> full duration (s) and distance (m) matrices over depot + stops."""
-    response = client.calculate_route_matrix(positions_of(ALL_STOPS))
-    rows = response["RouteMatrix"]
-    durations = [[int(cell["Duration"]) for cell in row] for row in rows]
-    distances = [[int(cell["Distance"]) for cell in row] for row in rows]
+def matrix_request_count(n_points: int) -> int:
+    """Number of square matrix requests needed for the configured tile size."""
+    return math.ceil(n_points / MATRIX_TILE_SIZE) ** 2
+
+
+def fetch_matrix(
+    client: RoutesClient,
+    stops: Sequence[Stop],
+) -> tuple[list[list[int]], list[list[int]]]:
+    """Fetch a full matrix in origin/destination tiles of at most 150x150."""
+    positions = positions_of(stops)
+    n = len(positions)
+    durations = [[0] * n for _ in range(n)]
+    distances = [[0] * n for _ in range(n)]
+
+    for origin_start in range(0, n, MATRIX_TILE_SIZE):
+        origins = positions[origin_start : origin_start + MATRIX_TILE_SIZE]
+        for destination_start in range(0, n, MATRIX_TILE_SIZE):
+            destinations = positions[
+                destination_start : destination_start + MATRIX_TILE_SIZE
+            ]
+            response = client.calculate_route_matrix(origins, destinations)
+            for row_offset, row in enumerate(response["RouteMatrix"]):
+                for column_offset, cell in enumerate(row):
+                    i = origin_start + row_offset
+                    j = destination_start + column_offset
+                    durations[i][j] = int(cell["Duration"])
+                    distances[i][j] = int(cell["Distance"])
     return durations, distances
 
 
-def solve(cfg: Config, verify_with_optimize_waypoints: bool = True) -> Solution:
+def solve(
+    cfg: Config,
+    verify_with_optimize_waypoints: bool = True,
+    deliveries: Sequence[Stop] = DELIVERIES,
+    depot: Stop = DEPOT,
+) -> Solution:
     started = time.perf_counter()
     client = RoutesClient(cfg)
-    durations, distances = fetch_matrix(client)
+    all_stops = [depot, *deliveries]
+    durations, distances = fetch_matrix(client, all_stops)
 
-    n = len(ALL_STOPS)
+    n = len(all_stops)
     service = [0] + [cfg.service_duration_s] * (n - 1)  # depot has no service time
 
     manager = pywrapcp.RoutingIndexManager(n, cfg.max_vehicles, DEPOT_INDEX)
@@ -92,7 +123,7 @@ def solve(cfg: Config, verify_with_optimize_waypoints: bool = True) -> Solution:
     assignment = routing.SolveWithParameters(params)
     if assignment is None:
         raise RuntimeError(
-            f"no assignment of {len(DELIVERIES)} stops to at most "
+            f"no assignment of {len(deliveries)} stops to at most "
             f"{cfg.max_vehicles} vehicles satisfies a "
             f"{hms(cfg.max_trip_duration_s)} trip limit -- raise max_vehicles, "
             f"raise the limit, or accept dropped visits via AddDisjunction"
@@ -115,7 +146,7 @@ def solve(cfg: Config, verify_with_optimize_waypoints: bool = True) -> Solution:
         nodes.append(DEPOT_INDEX)
         trips.append(
             Trip(
-                sequence=[ALL_STOPS[i].id for i in nodes],
+                sequence=[all_stops[i].id for i in nodes],
                 travel_s=travel_s,
                 service_s=sum(service[i] for i in nodes),
                 distance_m=distance_m,
@@ -123,7 +154,8 @@ def solve(cfg: Config, verify_with_optimize_waypoints: bool = True) -> Solution:
         )
 
     notes = [
-        f"one CalculateRouteMatrix call covered all {n}x{n} pairs; "
+        f"{client.calls.counts.get('CalculateRouteMatrix', 0)} "
+        f"CalculateRouteMatrix request(s) covered all {n}x{n} pairs; "
         f"the solver then ran entirely locally",
         "max travel time is expressed as the capacity of an OR-Tools time "
         "dimension, which is where capacity, time windows and shift limits "
@@ -131,12 +163,14 @@ def solve(cfg: Config, verify_with_optimize_waypoints: bool = True) -> Solution:
     ]
 
     if verify_with_optimize_waypoints:
+        matrix_requests = client.calls.counts.get("CalculateRouteMatrix", 0)
         notes.append(
-            f"the solve itself needed exactly 1 API call; the {len(trips)} "
+            f"the solve itself needed {matrix_requests} matrix request(s); the "
+            f"{len(trips)} "
             f"OptimizeWaypoints calls below are an optional cross-check and are "
             f"not required in production"
         )
-        notes.append(_verify(client, cfg, trips))
+        notes.append(_verify(client, cfg, trips, deliveries, depot))
 
     return Solution(
         approach="Option 2 (CalculateRouteMatrix + OR-Tools)",
@@ -152,14 +186,27 @@ def solve(cfg: Config, verify_with_optimize_waypoints: bool = True) -> Solution:
     )
 
 
-def _verify(client: RoutesClient, cfg: Config, trips: list[Trip]) -> str:
+def _verify(
+    client: RoutesClient,
+    cfg: Config,
+    trips: list[Trip],
+    deliveries: Sequence[Stop],
+    depot: Stop,
+) -> str:
     """Ask OptimizeWaypoints to sequence each trip and compare against the solver."""
     from option1_native_api.solve_native import price_subset
 
+    stops_by_id = {stop.id: stop for stop in deliveries}
     agreements = []
     for i, trip in enumerate(trips, 1):
         stop_ids = tuple(trip.delivery_ids)
-        service_view = price_subset(client, cfg, stop_ids)
+        service_view = price_subset(
+            client,
+            cfg,
+            stop_ids,
+            stops_by_id=stops_by_id,
+            depot=depot,
+        )
         same = service_view.sequence == trip.sequence or service_view.sequence == (
             trip.sequence[::-1]
         )

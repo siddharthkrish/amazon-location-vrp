@@ -30,12 +30,13 @@ import math
 import sys
 import time
 from pathlib import Path
+from typing import Sequence
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from common.als_client import RoutesClient, waypoint
 from common.config import Config
-from common.locations import BY_ID, DELIVERIES, DEPOT
+from common.locations import DELIVERIES, DEPOT, Stop
 from common.model import Solution, Trip, hms
 
 DEPOT_END_ID = "DEPOT_END"  # distinct from the origin id so Connections stay unambiguous
@@ -60,12 +61,21 @@ def _trip_from_response(response: dict, stop_ids: list[str]) -> Trip:
     )
 
 
-def price_subset(client: RoutesClient, cfg: Config, stop_ids: tuple[str, ...]) -> Trip:
+def price_subset(
+    client: RoutesClient,
+    cfg: Config,
+    stop_ids: tuple[str, ...],
+    *,
+    stops_by_id: dict[str, Stop] | None = None,
+    depot: Stop = DEPOT,
+) -> Trip:
     """One OptimizeWaypoints call: best depot -> stops -> depot trip for this set."""
+    if stops_by_id is None:
+        stops_by_id = {stop.id: stop for stop in DELIVERIES}
     response = client.optimize_waypoints(
-        origin=DEPOT.as_position(),
-        waypoints=[waypoint(BY_ID[i], cfg.service_duration_s) for i in stop_ids],
-        destination=DEPOT.as_position(),
+        origin=depot.as_position(),
+        waypoints=[waypoint(stops_by_id[i], cfg.service_duration_s) for i in stop_ids],
+        destination=depot.as_position(),
         origin_id="DEPOT",
         destination_id=DEPOT_END_ID,
     )
@@ -77,14 +87,21 @@ def price_subset(client: RoutesClient, cfg: Config, stop_ids: tuple[str, ...]) -
 # --------------------------------------------------------------------------
 
 
-def solve_exact(cfg: Config) -> Solution:
+def solve_exact(
+    cfg: Config,
+    deliveries: Sequence[Stop] = DELIVERIES,
+    depot: Stop = DEPOT,
+) -> Solution:
     started = time.perf_counter()
     client = RoutesClient(cfg)
-    ids = [s.id for s in DELIVERIES]
+    ids = [s.id for s in deliveries]
+    stops_by_id = {stop.id: stop for stop in deliveries}
     n = len(ids)
 
     # Step 1 -- the question the brief asks first: does one trip suffice?
-    single = price_subset(client, cfg, tuple(ids))
+    single = price_subset(
+        client, cfg, tuple(ids), stops_by_id=stops_by_id, depot=depot
+    )
     single_fits = single.total_s <= cfg.max_trip_duration_s
 
     notes = [
@@ -109,7 +126,16 @@ def solve_exact(cfg: Config) -> Solution:
     for size in range(1, n + 1):
         for combo in itertools.combinations(range(n), size):
             mask = sum(1 << i for i in combo)
-            trip = price_subset(client, cfg, tuple(ids[i] for i in combo))
+            if size == n:
+                trip = single
+            else:
+                trip = price_subset(
+                    client,
+                    cfg,
+                    tuple(ids[i] for i in combo),
+                    stops_by_id=stops_by_id,
+                    depot=depot,
+                )
             if trip.total_s <= cfg.max_trip_duration_s:
                 cost[mask] = trip
 
@@ -122,38 +148,50 @@ def solve_exact(cfg: Config) -> Solution:
             f"{hms(cfg.max_trip_duration_s)} limit cannot be met for these stops"
         )
 
-    # Step 3 -- exact set partitioning over bitmasks. best[mask] is the cheapest
-    # way to cover exactly the stops in `mask` using any number of trips.
+    # Step 3 -- exact set partitioning over bitmasks and vehicle counts.
     full = (1 << n) - 1
-    best: dict[int, float] = {0: 0.0}
-    choice: dict[int, int] = {}
-    for mask in range(1, full + 1):
-        lowest = mask & -mask  # anchor on one stop to avoid counting each partition n! times
-        remaining = mask ^ lowest
-        best_cost, best_part = math.inf, None
-        sub = remaining
-        while True:
-            part = sub | lowest
-            trip = cost.get(part)
-            if trip is not None:
-                candidate = trip.total_s + cfg.vehicle_fixed_cost_s + best[mask ^ part]
-                if candidate < best_cost:
-                    best_cost, best_part = candidate, part
-            if sub == 0:
-                break
-            sub = (sub - 1) & remaining
-        best[mask] = best_cost
-        if best_part is not None:
-            choice[mask] = best_part
+    best: dict[tuple[int, int], float] = {(0, 0): 0.0}
+    choice: dict[tuple[int, int], int] = {}
+    for vehicle_count in range(1, cfg.max_vehicles + 1):
+        for mask in range(1, full + 1):
+            lowest = mask & -mask
+            remaining = mask ^ lowest
+            best_cost, best_part = math.inf, None
+            sub = remaining
+            while True:
+                part = sub | lowest
+                trip = cost.get(part)
+                previous = best.get((mask ^ part, vehicle_count - 1))
+                if trip is not None and previous is not None:
+                    candidate = (
+                        trip.total_s + cfg.vehicle_fixed_cost_s + previous
+                    )
+                    if candidate < best_cost:
+                        best_cost, best_part = candidate, part
+                if sub == 0:
+                    break
+                sub = (sub - 1) & remaining
+            if best_part is not None:
+                best[(mask, vehicle_count)] = best_cost
+                choice[(mask, vehicle_count)] = best_part
 
-    if best[full] == math.inf:
-        raise RuntimeError("no partition of the stops satisfies the travel-time limit")
+    feasible_counts = [
+        count for count in range(1, cfg.max_vehicles + 1)
+        if (full, count) in best
+    ]
+    if not feasible_counts:
+        raise RuntimeError(
+            f"no partition of the stops satisfies the travel-time limit with "
+            f"at most {cfg.max_vehicles} vehicle(s)"
+        )
 
+    vehicle_count = min(feasible_counts, key=lambda count: best[(full, count)])
     trips, mask = [], full
     while mask:
-        part = choice[mask]
+        part = choice[(mask, vehicle_count)]
         trips.append(cost[part])
         mask ^= part
+        vehicle_count -= 1
     trips.sort(key=lambda t: t.sequence)
 
     subsets_priced = (1 << n) - 1
@@ -181,35 +219,52 @@ def solve_exact(cfg: Config) -> Solution:
 # --------------------------------------------------------------------------
 
 
-def _bearing_from_depot(stop) -> float:
-    return math.atan2(stop.lat - DEPOT.lat, stop.lon - DEPOT.lon)
+def _bearing_from_depot(stop: Stop, depot: Stop) -> float:
+    return math.atan2(stop.lat - depot.lat, stop.lon - depot.lon)
 
 
-def solve_sweep(cfg: Config) -> Solution:
+def solve_sweep(
+    cfg: Config,
+    deliveries: Sequence[Stop] = DELIVERIES,
+    depot: Stop = DEPOT,
+) -> Solution:
     """Cluster by bearing around the depot, let OptimizeWaypoints sequence and price."""
     started = time.perf_counter()
     client = RoutesClient(cfg)
+    stops_by_id = {stop.id: stop for stop in deliveries}
 
-    single = price_subset(client, cfg, tuple(s.id for s in DELIVERIES))
+    single = price_subset(
+        client,
+        cfg,
+        tuple(s.id for s in deliveries),
+        stops_by_id=stops_by_id,
+        depot=depot,
+    )
     if single.total_s <= cfg.max_trip_duration_s:
         return Solution(
             approach="Option 1 (ALS only) -- sweep heuristic",
             trips=[single],
             api_calls=client.calls.summary(),
-        api_call_count=client.calls.total,
+            api_call_count=client.calls.total,
             notes=[f"one trip fits in {hms(cfg.max_trip_duration_s)}"],
             optimality="optimal (single feasible trip)",
             wall_clock_s=time.perf_counter() - started,
         )
 
-    ordered = sorted(DELIVERIES, key=_bearing_from_depot)
+    ordered = sorted(deliveries, key=lambda stop: _bearing_from_depot(stop, depot))
     trips: list[Trip] = []
     current: list[str] = []
     current_trip: Trip | None = None
 
     for stop in ordered:
         candidate = current + [stop.id]
-        priced = price_subset(client, cfg, tuple(candidate))
+        priced = price_subset(
+            client,
+            cfg,
+            tuple(candidate),
+            stops_by_id=stops_by_id,
+            depot=depot,
+        )
         if priced.total_s <= cfg.max_trip_duration_s:
             current, current_trip = candidate, priced
         else:
@@ -218,7 +273,19 @@ def solve_sweep(cfg: Config) -> Solution:
                     f"{stop.id} alone exceeds the {hms(cfg.max_trip_duration_s)} limit"
                 )
             trips.append(current_trip)  # type: ignore[arg-type]
-            current, current_trip = [stop.id], price_subset(client, cfg, (stop.id,))
+            if len(trips) >= cfg.max_vehicles:
+                raise RuntimeError(
+                    f"the sweep heuristic needs more than "
+                    f"{cfg.max_vehicles} vehicle(s) to satisfy the "
+                    f"{hms(cfg.max_trip_duration_s)} trip limit"
+                )
+            current, current_trip = [stop.id], price_subset(
+                client,
+                cfg,
+                (stop.id,),
+                stops_by_id=stops_by_id,
+                depot=depot,
+            )
             if current_trip.total_s > cfg.max_trip_duration_s:
                 raise RuntimeError(f"{stop.id} alone exceeds the limit")
     if current_trip is not None:
